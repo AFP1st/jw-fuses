@@ -1,0 +1,1567 @@
+--[[--
+JW_Smoke_Effect_Claude.fuse  (v3.2)
+-----------------------
+A puff of smoke that comes from anything you plug in. No particles.
+
+  Nothing connected     -> one puff from the Puff Position point.
+  Source connected      -> the smoke comes off that shape: text, a logo, a cut-out, a polyline or
+                           ellipse mask. Whole Shape or Edge Only.
+
+  Smoke Type = Trail    -> for a moving Source. Smoke is left behind where the subject was over the last
+                           Life frames. It appears once, drifts, and thins away to nothing over its Life.
+                           Set Start Frame to the first frame of the clip (or of the mask tracking).
+                           Life = length of the trail. Smoke Over Subject = 0 keeps the subject clear.
+
+Burst Shape (Source page, Single Puff): Held = the burst keeps the outline the Source had when it went off, so it
+flies out cleanly from a moving subject. Live = the outline is followed all the time (text that writes on, etc).
+
+Paint (Smoke Type): a real splash of wet paint. Streaks shoot out from Puff Position, thin behind the tips, some
+snap, drops fly off, and it all stays where it lands. Spread Time = frames from the burst until it has settled.
+The Source is not used. With Start to End timing it fades away just before End Frame.
+
+Number of Bursts (Smoke page, Single Puff): the burst goes off that many times. With Life timing, Frames Between
+Bursts sets the gap. With Start to End, the bursts are spread evenly and the last one has gone by End Frame.
+
+Timing (Smoke page):
+  Life         - the smoke starts on Start Frame and lasts for its Life.
+  Start to End - it starts on Start Frame and has completely gone by End Frame. Splash colours keep the gaps
+                 between their own start frames. Continuous and Trail stop giving off smoke early enough to clear.
+  The two playhead buttons set the frames from wherever the playhead is.
+
+Inputs (all optional):
+  Background - picture that goes behind the smoke. Leave it empty to use the fuse as an overlay.
+  Source     - the shape the smoke comes from. Read from its alpha, or from its brightness.
+
+Colours: one colour (with an end colour), or Multi-Colour Splash - two to four colours that burst out
+in their own directions and mix where they meet. Each colour has its own Start Frame and Life.
+Locations (Colour page): Global = all colours burst from one point. Individual = each colour has its own
+position, angle, speed and travel, so they can come from different places and collide.
+
+Burst page: speed, force, gravity, flying droplets and an aimed fan. Quick Looks set it all up in one click.
+
+Powder Grain (Look page, Single Puff and Continuous): turns the smoke into dry powder, a dusty cloud full of fine
+specks thrown out in jets. Droplet Size sets the size of the specks, Gravity lets them fall.
+
+Sizes are measured against the frame, so it looks the same at any resolution.
+
+Install: copy into your Fuses folder and restart Resolve.
+  Resolve (Windows): %APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses\
+--]]--
+
+FuRegisterClass("JW_Smoke_Effect_Claude", CT_SourceTool, {
+	REGS_Name              = "JW_Smoke_Effect_Claude",
+	REGS_Category          = "Fuses",
+	REGS_OpIconString      = "JWS",
+	REGS_OpDescription     = "Smoke puff from a point, text, mask or edge",
+	REG_NoObjMatCtrls      = true,
+	REG_NoMotionBlurCtrls  = true,
+	REG_Source_GlobalCtrls = true,
+	REG_Source_SizeCtrls   = true,
+	REG_Source_AspectCtrls = true,
+	REG_Source_DepthCtrls  = true,
+	REG_OpNoMask           = true,
+	REG_TimeVariant        = true,
+	REG_Fuse_NoEdit        = false,
+	REG_Fuse_NoReload      = false,
+	REG_Version            = 4,
+})
+
+-- ---------------------------------------------------------------------------
+-- GPU kernel
+-- ---------------------------------------------------------------------------
+
+SmokeParams = [[
+	int   size[2];
+	int   pass;
+	int   single;
+	int   readMode;
+	int   invert;
+	int   edgeOnly;
+	int   jump;
+	float scl[2];
+	float rad;
+	int   hasSource;
+	int   hasBack;
+	int   layers;
+	int   burst;
+	float ages[16];
+	float seeds[16];
+	float frames[16];
+	int   byLayer;
+	float psize;
+	float reach;
+	float thick;
+	float rise;
+	float side;
+	float breakUp;
+	float turb;
+	float churn;
+	float lump;
+	float col1[3];
+	float col2[3];
+	float srcCol;
+	int   ncol;
+	float cols[12];
+	float splash;
+	float angs[4];
+	float ctrs[8];
+	float spds[4];
+	float travs[4];
+	float room;
+	float mixPow;
+	float force;
+	float gravity;
+	float drops;
+	float dropSize;
+	float glow;
+	float shade;
+	float light[2];
+	float edgeFade;
+	float opacity;
+	int   picMode;
+	float picAge;
+	float snap[4];
+	float over;
+	float tframe;
+	float fanRoom;
+	float streaks;
+	float grain;
+]]
+
+SmokeSource = [[
+
+__DEVICE__ float js_clamp(float x) { return x < 0.0f ? 0.0f : (x > 1.0f ? 1.0f : x); }
+
+__DEVICE__ float js_mix(float a, float b, float t) { return a + (b - a) * t; }
+
+__DEVICE__ float js_smooth(float e0, float e1, float x)
+{
+	float t = js_clamp((x - e0) / (e1 - e0));
+	return t * t * (3.0f - 2.0f * t);
+}
+
+// one corner of the noise grid: a random direction dotted with the offset
+__DEVICE__ float js_grad(int ix, int iy, int iz, float x, float y, float z)
+{
+	unsigned int h = (unsigned int)(ix + 4096) * 374761393u + (unsigned int)(iy + 4096) * 668265263u + (unsigned int)(iz + 4096) * 1440662683u;
+	h = (h ^ (h >> 13)) * 1274126177u;
+	h = h ^ (h >> 16);
+	int k = (int)(h & 15u);
+	float u = k < 8 ? x : y;
+	float v = k < 4 ? y : ((k == 12 || k == 14) ? x : z);
+	return ((k & 1) == 0 ? u : -u) + ((k & 2) == 0 ? v : -v);
+}
+
+__DEVICE__ float js_noise(float x, float y, float z)
+{
+	float fx0 = _floor(x);
+	float fy0 = _floor(y);
+	float fz0 = _floor(z);
+	int ix = (int)fx0;
+	int iy = (int)fy0;
+	int iz = (int)fz0;
+	float fx = x - fx0;
+	float fy = y - fy0;
+	float fz = z - fz0;
+	float ux = fx * fx * fx * (fx * (fx * 6.0f - 15.0f) + 10.0f);
+	float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
+	float uz = fz * fz * fz * (fz * (fz * 6.0f - 15.0f) + 10.0f);
+	float a = js_mix(js_grad(ix, iy, iz, fx, fy, fz), js_grad(ix + 1, iy, iz, fx - 1.0f, fy, fz), ux);
+	float b = js_mix(js_grad(ix, iy + 1, iz, fx, fy - 1.0f, fz), js_grad(ix + 1, iy + 1, iz, fx - 1.0f, fy - 1.0f, fz), ux);
+	float c = js_mix(js_grad(ix, iy, iz + 1, fx, fy, fz - 1.0f), js_grad(ix + 1, iy, iz + 1, fx - 1.0f, fy, fz - 1.0f), ux);
+	float d = js_mix(js_grad(ix, iy + 1, iz + 1, fx, fy - 1.0f, fz - 1.0f), js_grad(ix + 1, iy + 1, iz + 1, fx - 1.0f, fy - 1.0f, fz - 1.0f), ux);
+	return js_mix(js_mix(a, b, uy), js_mix(c, d, uy), uz);
+}
+
+// layered noise, centred on 0
+__DEVICE__ float js_fbm(float x, float y, float z, int oct)
+{
+	float s = 0.0f;
+	float a = 0.5f;
+	for (int i = 0; i < oct; i++)
+	{
+		s += a * js_noise(x, y, z);
+		float t = x * 1.62f + y * 1.18f + 17.3f;
+		y = y * 1.62f - x * 1.18f + 5.7f;
+		x = t;
+		z = z * 1.5f + 3.1f;
+		a *= 0.56f;
+	}
+	return s;
+}
+
+// softer noise for the trail: every layer changes at the same slow pace, so fine detail never flickers
+__DEVICE__ float js_calm(float x, float y, float z, int oct)
+{
+	float s = 0.0f;
+	float a = 0.5f;
+	for (int i = 0; i < oct; i++)
+	{
+		s += a * js_noise(x, y, z + 3.1f * (float)i);
+		float t = x * 1.62f + y * 1.18f + 17.3f;
+		y = y * 1.62f - x * 1.18f + 5.7f;
+		x = t;
+		a *= 0.5f;
+	}
+	return s;
+}
+
+__DEVICE__ float js_rand(int a, int b)
+{
+	unsigned int h = (unsigned int)(a + 77) * 374761393u + (unsigned int)(b + 991) * 668265263u;
+	h = (h ^ (h >> 13)) * 1274126177u;
+	h = h ^ (h >> 16);
+	return (float)(h & 65535u) / 65535.0f;
+}
+
+// ---- paint: distance to one colour's paint at a pixel. All lengths in units of H
+__DEVICE__ float jp_dist(float px, float py, float t, float aim, float room, float R, float drops, float dropSize, int seed)
+{
+	if (t <= 0.0f) return 0.2f;
+	float ta = t;
+	float K = 95.0f;
+	float sum = 0.0f;
+	float r0 = _sqrtf(px * px + py * py);
+	// the pool in the middle
+	{
+		float e = 1.0f - _expf(-4.5f * ta);
+		float ca = _cosf(aim), sa = _sinf(aim);
+		float off = room > 5.0f ? 0.0f : 0.20f * R * e;
+		float qx = px - ca * off, qy = py - sa * off;
+		float d = _sqrtf(qx * qx + qy * qy) - R * (0.05f + 0.20f * e);
+		sum += _expf(-K * d);
+	}
+	int n = (int)(room * 5.2f + 2.5f);
+	for (int j = 0; j < n; j++)
+	{
+		float h1 = js_rand(j * 7, seed), h2 = js_rand(j * 7 + 1, seed), h3 = js_rand(j * 7 + 2, seed);
+		float h4 = js_rand(j * 7 + 3, seed), h5 = js_rand(j * 7 + 4, seed), h6 = js_rand(j * 7 + 5, seed);
+		// spread evenly round the fan, then shaken
+		float an = aim + (((float)j + 0.15f + 0.7f * h1) / (float)n - 0.5f) * room;
+		float ca = _cosf(an), sa = _sinf(an);
+		float L = R * (0.38f + 0.35f * h2 + 0.62f * h2 * h2 * h2);
+		float tt = (ta - 0.10f * h3) / (0.75f + 0.5f * h4);
+		if (tt <= 0.0f) continue;
+		float k = 3.2f + 2.0f * h5;
+		float vel = _expf(-k * tt);
+		float xh = L * (1.0f - vel);
+		if (r0 > xh + 0.12f) continue;
+		float x = px * ca + py * sa;
+		float y = py * ca - px * sa;
+		y -= (h6 - 0.5f) * 0.5f / R * x * x;
+		float land = js_smooth(0.45f, 1.5f, tt);
+		float rh = R * (0.016f + 0.050f * h3 * h3 + 0.018f * h5) * (0.70f + 0.42f * land);
+		// the tail: fat at the pool, thin towards the tip, thinner as it is pulled out
+		float u = js_clamp(x / _fmaxf(xh, 0.0001f));
+		float w = R * js_mix(0.085f + 0.03f * h4, 0.011f + 0.012f * h2, _powf(u, 0.55f));
+		w *= 1.0f - 0.25f * land * u;
+		// some tails snap
+		if (h4 > 0.55f)
+		{
+			float g = (u - 0.72f) / 0.16f;
+			w -= R * 0.045f * js_smooth(0.35f, 0.95f, tt) * _expf(-g * g);
+		}
+		float cx = x < 0.0f ? 0.0f : (x > xh ? xh : x);
+		float d = _sqrtf((x - cx) * (x - cx) + y * y) - w;
+		sum += _expf(-K * d);
+		// the blob at the tip, pulled long while it flies
+		float st = 1.0f + 2.4f * vel;
+		float bx = (x - xh + rh * (st - 1.0f) * 0.6f) / st;
+		float by = y * (1.0f + 0.35f * vel);
+		d = _sqrtf(bx * bx + by * by) - rh;
+		sum += _expf(-K * d);
+	}
+	float best = sum > 1.0e-8f ? -_logf(sum) / K : 0.2f;
+	// loose drops, each lands on its own
+	int nd = (int)((room > 5.0f ? 110.0f : 40.0f) * drops + 0.5f);
+	for (int j = 0; j < nd; j++)
+	{
+		float h1 = js_rand(j * 5 + 900, seed), h2 = js_rand(j * 5 + 901, seed), h3 = js_rand(j * 5 + 902, seed);
+		float h4 = js_rand(j * 5 + 903, seed);
+		float an = aim + (h1 - 0.5f) * room * 1.15f;
+		float ca = _cosf(an), sa = _sinf(an);
+		float tt = (ta - 0.12f * h4) / (0.55f + 0.5f * h2);
+		if (tt <= 0.0f) continue;
+		float vel = _expf(-3.4f * tt);
+		float xh = R * (0.45f + 1.15f * h2) * (1.0f - vel);
+		float rad = R * (0.0045f + 0.026f * h3 * h3 * h3) * dropSize * js_smooth(0.0f, 0.15f, tt);
+		if (rad < 0.0003f) continue;
+		float dx = px - ca * xh, dy = py - sa * xh;
+		if (dx * dx + dy * dy > 0.03f) continue;
+		// long in flight, slightly oval once down
+		float x = (dx * ca + dy * sa) / (1.0f + 5.0f * vel + 0.35f * h4), y = dy * ca - dx * sa;
+		best = _fminf(best, _sqrtf(x * x + y * y) - rad);
+	}
+	return _fminf(best, 0.2f);
+}
+
+__DEVICE__ float jp_height(float d, float px, float py, float B, float streaks)
+{
+	// rounded edge of a thick wet layer
+	float q = 1.0f - js_clamp(-d / B);
+	float h = B * _sqrtf(_fmaxf(0.0f, 1.0f - q * q));
+	float r = _sqrtf(px * px + py * py) + 0.0001f;
+	// folds in the thick middle, clean arms
+	float inn = js_mix(0.30f, 1.0f, js_smooth(0.6f, 2.2f, -d / B)) * js_smooth(0.0f, 1.0f, h / B);
+	float ux = px / r, uy = py / r;
+	float bx = js_calm(px * 4.2f + 3.0f, py * 4.2f, 7.0f, 2), by = js_calm(px * 4.2f, py * 4.2f + 9.0f, 9.0f, 2);
+	float fx = px + bx * 0.16f, fy = py + by * 0.16f;
+	float lump = js_calm(fx * 6.5f, fy * 6.5f, 3.0f, 2);
+	float ang = js_calm(ux * 3.6f + bx * 1.3f, uy * 3.6f + by * 1.3f, r * 5.0f, 2) * js_smooth(0.05f, 0.22f, r);
+	float fold = js_calm(fx * 13.0f + 5.0f, fy * 13.0f, 5.0f, 2);
+	fold = _sqrtf(fold * fold + 0.004f);
+	// streaks running out from the middle, wandering instead of ruler-straight
+	float rip = js_calm(ux * 6.0f + bx * 1.1f, uy * 6.0f + by * 1.1f, r * 4.0f + 4.0f, 3) * js_smooth(0.02f, 0.18f, r);
+	return h + inn * (0.050f * lump + 0.022f * ang + 0.020f * fold + 0.045f * streaks * rip) * (B / 0.020f);
+}
+
+__KERNEL__ void SmokeKernel(__CONSTANTREF__ SmokeParams *params,
+	__TEXTURE2D__ imgA, __TEXTURE2D__ imgB, __TEXTURE2D__ imgC, __TEXTURE2D__ imgD,
+	__TEXTURE2D_WRITE__ dst)
+{
+	DEFINE_KERNEL_ITERATORS_XY(x, y)
+	if (x < params->size[0] && y < params->size[1])
+	{
+		float sw = (float)params->size[0];
+		float sh = (float)params->size[1];
+		float fpx = (float)x + 0.5f;
+		float fpy = (float)y + 0.5f;
+		float u = fpx / sw;
+		float v = fpy / sh;
+		float H = sw < sh ? sw : sh;
+		float4 outc = to_float4(0.0f, 0.0f, 0.0f, 0.0f);
+
+		if (params->pass == 0)
+		{
+			// place an input on the canvas, centred
+			float su = (u - 0.5f) * params->scl[0] + 0.5f;
+			float sv = (v - 0.5f) * params->scl[1] + 0.5f;
+			if (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f)
+			{
+				float4 c = _tex2DVecN(imgA, su, sv, 15);
+				// drawn masks (polyline, ellipse...) have one channel only
+				if (params->single != 0) c = to_float4(c.x, c.x, c.x, c.x);
+				outc = c;
+			}
+		}
+		else if (params->pass == 1)
+		{
+			// seeds: pixels the smoke comes from. imgA = placed source
+			float m[5];
+			for (int k = 0; k < 5; k++)
+			{
+				float ox = k == 1 ? 1.0f : (k == 2 ? -1.0f : 0.0f);
+				float oy = k == 3 ? 1.0f : (k == 4 ? -1.0f : 0.0f);
+				float4 c = _tex2DVecN(imgA, (fpx + ox) / sw, (fpy + oy) / sh, 15);
+				m[k] = params->readMode == 0 ? c.w : 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+				if (params->invert != 0) m[k] = 1.0f - m[k];
+			}
+			bool on = m[0] >= 0.35f;
+			if (params->edgeOnly != 0)
+				on = on && (m[1] < 0.35f || m[2] < 0.35f || m[3] < 0.35f || m[4] < 0.35f);
+			if (on) outc = to_float4(fpx, fpy, 0.0f, 1.0f);
+		}
+		else if (params->pass == 2)
+		{
+			// spread the nearest seed outwards, halving the jump each time. imgA = seeds
+			float best = 1.0e20f;
+			float j = (float)params->jump;
+			for (int b = -1; b <= 1; b++)
+			{
+				for (int a = -1; a <= 1; a++)
+				{
+					float qx = fpx + (float)a * j;
+					float qy = fpy + (float)b * j;
+					if (qx < 0.0f || qy < 0.0f || qx > sw || qy > sh) continue;
+					float4 c = _tex2DVecN(imgA, qx / sw, qy / sh, 15);
+					if (c.w < 0.5f) continue;
+					float dx = c.x - fpx;
+					float dy = c.y - fpy;
+					float d = dx * dx + dy * dy;
+					if (d < best)
+					{
+						best = d;
+						outc = to_float4(c.x, c.y, 0.0f, 1.0f);
+					}
+				}
+			}
+		}
+		else if (params->pass == 3)
+		{
+			// distance to the source in x. imgA = nearest seeds
+			float4 c = _tex2DVecN(imgA, u, v, 15);
+			float d = 1.0e6f;
+			if (c.w > 0.5f) d = _sqrtf((c.x - fpx) * (c.x - fpx) + (c.y - fpy) * (c.y - fpy));
+			outc = to_float4(d, d, d, d);
+		}
+		else if (params->pass == 4)
+		{
+			// colour of the nearest bit of source. imgA = nearest seeds, imgB = placed source
+			float4 c = _tex2DVecN(imgA, u, v, 15);
+			if (c.w > 0.5f)
+			{
+				float4 s = _tex2DVecN(imgB, c.x / sw, c.y / sh, 15);
+				float a = s.w > 0.05f ? s.w : 1.0f;
+				outc = to_float4(js_clamp(s.x / a), js_clamp(s.y / a), js_clamp(s.z / a), 1.0f);
+			}
+		}
+		else if (params->pass == 5 || params->pass == 6)
+		{
+			float sig = params->rad * 0.5f + 0.0001f;
+			float sr = 0.0f, sg = 0.0f, sb = 0.0f, sa = 0.0f, ws = 0.0f;
+			for (int i = -8; i <= 8; i++)
+			{
+				float o = (float)i * params->rad / 8.0f;
+				float wgt = _expf(-(o * o) / (2.0f * sig * sig));
+				float4 c;
+				if (params->pass == 5) c = _tex2DVecN(imgA, u + o / sw, v, 15);
+				else c = _tex2DVecN(imgA, u, v + o / sh, 15);
+				sr += c.x * wgt; sg += c.y * wgt; sb += c.z * wgt; sa += c.w * wgt; ws += wgt;
+			}
+			outc = to_float4(sr / ws, sg / ws, sb / ws, sa / ws);
+		}
+		else if (params->pass == 7)
+		{
+			// the smoke. imgA = distance to the source, imgB = source colour
+			float ar = 0.0f, ag = 0.0f, ab = 0.0f, aa = 0.0f;
+			for (int k = 0; k < params->layers; k++)
+			{
+				float f = 1.0f / params->lump;
+
+				// one pass per colour. Where they overlap, the strongest one shows most
+				float wr = 0.0f, wg = 0.0f, wb = 0.0f, wt = 0.0f, keep = 1.0f;
+				for (int c = 0; c < params->ncol; c++)
+				{
+					int id = k * 4 + c;
+					float fc = (float)c;
+					int ch = params->byLayer != 0 ? k : c;
+					float s = params->ages[id];
+					if (s <= 0.0f || s >= 1.0f) continue;
+					float grow;
+					if (params->burst != 0) grow = 0.02f + params->force * (1.0f - _powf(1.0f - s, 9.0f * params->spds[c])) + (0.98f - params->force) * s;
+					else grow = 0.06f + 0.94f * (1.0f - (1.0f - s) * (1.0f - s));
+					float R = params->psize * params->reach * H * grow;
+					float dx = params->side * H * s * s;
+					float dy = params->rise * H * s - params->gravity * H * s * s;
+					float sd = params->seeds[id] + fc * 2.37f;
+					float qx = fpx - params->ctrs[c * 2] * sw - dx;
+					float qy = fpy - params->ctrs[c * 2 + 1] * sh - dy;
+					float ca = 1.0f, sa = 0.0f, thx = 0.0f, thy = 0.0f;
+					if (params->ncol > 1)
+					{
+						// throw this colour out in its own direction
+						float an = params->angs[c];
+						ca = _cosf(an);
+						sa = _sinf(an);
+						float th = params->splash * R * (params->hasSource != 0 ? 0.35f : 0.62f) + params->travs[c] * H * grow;
+						thx = ca * th;
+						thy = sa * th;
+						qx -= thx;
+						qy -= thy;
+					}
+
+					// texture opens up with the puff
+					float N = R;
+					float base;
+					if (params->hasSource != 0)
+					{
+						N = 0.36f * H * (0.55f + 0.45f * grow);
+						float4 dd = _tex2DVecN(imgA, (fpx - dx - thx) / sw, (fpy - dy - thy) / sh, 15);
+						base = (ch == 0 ? dd.x : (ch == 1 ? dd.y : (ch == 2 ? dd.z : dd.w))) / R;
+					}
+					else
+					{
+						if (params->ncol > 1)
+						{
+							// a splash is longer than it is wide
+							float al = (qx * ca + qy * sa) / (1.0f + 0.35f * params->splash);
+							float ac = (qy * ca - qx * sa) * 1.15f;
+							qx = al * ca - ac * sa;
+							qy = al * sa + ac * ca;
+						}
+						base = _sqrtf(qx * qx + qy * qy) / R;
+					}
+					if (base > 1.3f) continue;
+
+					float r1 = qx / N;
+					float r2 = qy / N;
+					float z = sd * 7.31f + params->frames[id] * params->churn;
+					float o1 = sd * 3.7f;
+					float w1 = js_fbm(r1 * 1.1f * f + 31.4f + o1, r2 * 1.1f * f, z, 4) * params->turb * 0.42f;
+					float w2 = js_fbm(r1 * 1.1f * f, r2 * 1.1f * f + 77.2f + o1, z + 9.0f, 4) * params->turb * 0.42f;
+
+					float tx = (r1 + w1) * 2.4f * f + o1;
+					float ty = (r2 + w2) * 2.4f * f;
+					float n = js_fbm(tx, ty, z, 7);
+					float nl = js_fbm(tx + params->light[0] * 0.26f, ty + params->light[1] * 0.26f, z, 5);
+
+					float dn;
+					if (params->hasSource != 0)
+					{
+						float4 dd = _tex2DVecN(imgA, (fpx - dx - thx + w1 * R) / sw, (fpy - dy - thy + w2 * R) / sh, 15);
+						dn = (ch == 0 ? dd.x : (ch == 1 ? dd.y : (ch == 2 ? dd.z : dd.w))) / R;
+					}
+					else dn = _sqrtf((r1 + w1) * (r1 + w1) + (r2 + w2) * (r2 + w2));
+
+					float er = params->breakUp * _fmaxf(0.0f, (s - 0.12f) / 0.88f);
+					float den = 0.86f - dn * (1.0f - 0.4f * s) + n * (1.0f + 1.1f * s) - er * 0.85f;
+					den = _fmaxf(0.0f, den);
+					float o = 1.0f - _expf(-den * params->thick * (3.6f - 2.3f * s));
+					o *= _fminf(1.0f, (1.0f - s) / 0.45f);
+					o *= js_clamp((1.25f - base) * 2.5f);
+					if (params->burst == 0) o *= js_smooth(0.0f, 0.22f, s) * 0.8f;
+					float dustLit = 1.0f;
+					if (params->grain > 0.0f)
+					{
+						// dry powder: straight dusty jets with no liquid swirl, plus thousands of fine specks
+						float rr = _sqrtf(r1 * r1 + r2 * r2) + 1.0e-4f;
+						float dq = params->hasSource != 0 ? base : rr;
+						float ux = r1 / rr;
+						float uy = r2 / rr;
+						float jet = js_fbm(ux * 2.6f + o1, uy * 2.6f, sd * 5.1f, 4);
+						float ray = js_fbm(ux * 9.0f + o1, uy * 9.0f, sd * 3.3f + dq * 1.4f, 4);
+						float billow = js_fbm(r1 * 3.2f * f + o1, r2 * 3.2f * f, z, 6);
+						float jr = dq / _fmaxf(0.35f, 0.78f + 0.95f * jet);
+						float fall = js_smooth(0.0f, 0.03f, s) * _fminf(1.0f, (1.0f - s) / 0.6f) * js_clamp((1.25f - base) * 2.5f);
+						float dd = 0.98f - jr * (1.0f - 0.2f * s) + billow * 1.15f + ray * 0.75f - er * 0.55f;
+						float od = (1.0f - _expf(-_fmaxf(0.0f, dd) * params->thick * (1.9f - 1.3f * s))) * fall;
+						float clear = 1.0f;
+						float gv = 0.0f;
+						for (int g = 0; g < 4; g++)
+						{
+							// the specks ride outward with the cloud, the coarse ones drop a little faster
+							float cells = 190.0f / (1.0f + 0.55f * (float)g) / params->dropSize;
+							float cpx = N / cells;
+							float gx = r1 * cells + 37.0f * (float)g;
+							float gy = (r2 + params->gravity * s * s * 0.22f * (float)g * H / N) * cells + 91.0f * (float)g;
+							int cx = (int)_floor(gx);
+							int cy = (int)_floor(gy);
+							int hs = (int)(sd * 131.0f) + g * 1013;
+							float q1 = js_rand(cx * 3 + cy * 7919, hs);
+							float q2 = js_rand(cx * 5 + cy * 6101, hs + 311);
+							float q3 = js_rand(cx * 11 + cy * 4273, hs + 733);
+							float chance = js_clamp((dd + 0.32f) * 0.75f) * js_clamp(0.35f + params->thick * 0.35f);
+							if (q3 > chance) continue;
+							float ox = (gx - (float)cx - 0.3f - 0.4f * q1) * cpx;
+							float oy = (gy - (float)cy - 0.3f - 0.4f * q2) * cpx;
+							float gr = _fminf(cpx * 0.32f, H * 0.00125f * (0.55f + 0.9f * q1 * q2 * 2.0f + 0.25f * (float)g) * params->dropSize);
+							float ga = (1.0f - js_smooth(gr * 0.5f, gr + 0.7f, _sqrtf(ox * ox + oy * oy))) * fall;
+							clear *= 1.0f - ga;
+							gv += ga * (q2 - 0.45f);
+						}
+						float op = 1.0f - (1.0f - od * 0.8f) * clear;
+						o = js_mix(o, op, params->grain);
+						dustLit = js_mix(1.0f, 0.88f + billow * 0.7f * params->shade + gv * 0.7f, params->grain);
+					}
+					if (o <= 0.0f) continue;
+
+					float lit = 1.0f + params->shade * (-0.12f + (n - nl) * 0.6f + (params->hasSource != 0 ? 0.0f : r2 * 0.12f * params->light[1]));
+					lit = _fmaxf(0.3f, _fminf(1.08f, lit));
+					if (params->grain > 0.0f) lit = js_mix(lit, _fmaxf(0.35f, _fminf(1.3f, dustLit)), params->grain);
+					float cr, cg, cb;
+					float wgt = 1.0f;
+					if (params->ncol > 1)
+					{
+						cr = params->cols[c * 3];
+						cg = params->cols[c * 3 + 1];
+						cb = params->cols[c * 3 + 2];
+						// each colour is stronger in its own patches
+						float pn = js_fbm(r1 * 1.3f + w1 + 11.0f * fc, r2 * 1.3f + w2 + o1, z * 0.7f, 3);
+						wgt = _powf(o, params->mixPow) * _expf(pn * 1.6f * params->mixPow) + 1.0e-6f;
+					}
+					else
+					{
+						float t = js_smooth(0.05f, 0.75f, s);
+						cr = js_mix(params->col1[0], params->col2[0], t);
+						cg = js_mix(params->col1[1], params->col2[1], t);
+						cb = js_mix(params->col1[2], params->col2[2], t);
+					}
+					if (params->srcCol > 0.0f)
+					{
+						float4 sc = _tex2DVecN(imgB, (fpx - dx - thx + w1 * R) / sw, (fpy - dy - thy + w2 * R) / sh, 15);
+						cr = js_mix(cr, sc.x, params->srcCol);
+						cg = js_mix(cg, sc.y, params->srcCol);
+						cb = js_mix(cb, sc.z, params->srcCol);
+					}
+					wr += cr * lit * wgt;
+					wg += cg * lit * wgt;
+					wb += cb * lit * wgt;
+					wt += wgt;
+					keep *= 1.0f - o;
+				}
+				if (wt <= 0.0f) continue;
+				float a = 1.0f - keep;
+				ar = wr / wt * a + ar * (1.0f - a);
+				ag = wg / wt * a + ag * (1.0f - a);
+				ab = wb / wt * a + ab * (1.0f - a);
+				aa = a + aa * (1.0f - a);
+			}
+			// droplets flung out by the burst
+			if (params->drops > 0.0f && params->burst != 0 && params->hasSource == 0)
+			{
+				int cnt = (int)(params->drops * 40.0f + 0.5f);
+				for (int kc = 0; kc < params->layers * params->ncol; kc++)
+				{
+					int c = kc % params->ncol;
+					int id = (kc / params->ncol) * 4 + c;
+					float s = params->ages[id];
+					if (s <= 0.0f || s >= 1.0f) continue;
+					float slow = _powf(1.0f - s, 6.0f * params->spds[c]);
+					float go = 0.86f * (1.0f - slow) + 0.14f * s;
+					float aim = params->angs[c];
+					float room = params->room;
+					int sd = (int)(params->seeds[id] * 131.0f) + c * 17;
+					float cr = params->ncol > 1 ? params->cols[c * 3] : params->col1[0];
+					float cg = params->ncol > 1 ? params->cols[c * 3 + 1] : params->col1[1];
+					float cb = params->ncol > 1 ? params->cols[c * 3 + 2] : params->col1[2];
+					for (int j = 0; j < cnt; j++)
+					{
+						float h1 = js_rand(j * 4, sd);
+						float h2 = js_rand(j * 4 + 1, sd);
+						float h3 = js_rand(j * 4 + 2, sd);
+						float an = aim + (h1 - 0.5f) * room;
+						float ca = _cosf(an);
+						float sa = _sinf(an);
+						float D = params->psize * H * (0.7f + 1.5f * h2) * go * (0.5f + 0.5f * params->splash) + params->travs[c] * H * go;
+						float qx = fpx - params->ctrs[c * 2] * sw - params->side * H * s * s - ca * D;
+						float qy = fpy - params->ctrs[c * 2 + 1] * sh - params->rise * H * s * 0.5f + params->gravity * 1.6f * H * s * s - sa * D;
+						float rad = H * (0.0022f + 0.012f * h3 * h3 * h3) * params->dropSize * _sqrtf(1.0f - s);
+						float len = 1.0f + 7.0f * slow;
+						if (qx * qx + qy * qy > rad * rad * len * len * 4.0f + 9.0f) continue;
+						float al = (qx * ca + qy * sa) / len;
+						float ac = qy * ca - qx * sa;
+						float d = _sqrtf(al * al + ac * ac);
+						float a = (1.0f - js_smooth(rad * 0.55f, rad + 0.8f, d)) * _fminf(1.0f, (1.0f - s) / 0.5f) * js_smooth(0.0f, 0.03f, s);
+						if (a <= 0.0f) continue;
+						float lit = 1.0f + params->shade * 0.22f * (qx * params->light[0] + qy * params->light[1]) / (rad * len + 0.5f);
+						lit = _fmaxf(0.5f, _fminf(1.15f, lit));
+						ar = cr * lit * a + ar * (1.0f - a);
+						ag = cg * lit * a + ag * (1.0f - a);
+						ab = cb * lit * a + ab * (1.0f - a);
+						aa = a + aa * (1.0f - a);
+					}
+				}
+			}
+			// thin to nothing before the frame edge, so a shrunk overlay never shows a cut line
+			float ef = params->opacity;
+			if (params->edgeFade > 0.0f)
+			{
+				float ex = _fminf(fpx, sw - fpx);
+				float ey = _fminf(fpy, sh - fpy);
+				ef *= js_smooth(0.0f, 1.0f, (_fminf(ex, ey) / H - 0.01f) / params->edgeFade);
+			}
+			outc = to_float4(ar * ef, ag * ef, ab * ef, aa * ef);
+		}
+		else if (params->pass == 14)
+		{
+			// paint: how far each colour's paint is from here, one channel per colour
+			float q[4];
+			for (int c = 0; c < 4; c++)
+			{
+				q[c] = 0.2f;
+				if (c >= params->ncol) continue;
+				float px = (fpx - params->ctrs[c * 2] * sw) / H;
+				float py = (fpy - params->ctrs[c * 2 + 1] * sh) / H;
+				float n1 = js_calm(px * 9.0f, py * 9.0f, 1.5f, 3), n2 = js_calm(px * 9.0f + 40.0f, py * 9.0f, 1.5f, 3);
+				px += n1 * 0.0133f * params->turb;
+				py += n2 * 0.0133f * params->turb;
+				q[c] = jp_dist(px, py, params->ages[c], params->angs[c], params->fanRoom, params->psize * 1.16f, params->drops, params->dropSize, (int)(params->seeds[c] * 31.0f) + 1 + c * 17);
+			}
+			outc = to_float4(q[0], q[1], q[2], q[3]);
+		}
+		else if (params->pass == 15)
+		{
+			// paint: colour, wet shine and shading. imgA = distances
+			float B = 0.020f * _fmaxf(params->thick, 0.05f);
+			float hg[5];
+			float m0 = 0.2f;
+			float4 q0 = _tex2DVecN(imgA, u, v, 15);
+			for (int k = 0; k < 5; k++)
+			{
+				float ox = k == 1 ? 1.0f : (k == 2 ? -1.0f : 0.0f);
+				float oy = k == 3 ? 1.0f : (k == 4 ? -1.0f : 0.0f);
+				float4 q = _tex2DVecN(imgA, (fpx + ox) / sw, (fpy + oy) / sh, 15);
+				float m = _fminf(_fminf(q.x, q.y), _fminf(q.z, q.w));
+				if (k == 0) m0 = m;
+				hg[k] = jp_height(m, (fpx + ox - params->ctrs[0] * sw) / H, (fpy + oy - params->ctrs[1] * sh) / H, B, params->streaks);
+			}
+			float a = js_clamp(0.5f - m0 * H);
+			if (a > 0.0f)
+			{
+				float cr = params->col1[0], cg = params->col1[1], cb = params->col1[2];
+				if (params->ncol > 1)
+				{
+					float wt = 0.0f;
+					cr = 0.0f; cg = 0.0f; cb = 0.0f;
+					// the colours meet in a wavy, runny line instead of a straight one
+					float dw[4];
+					float mw = 10.0f;
+					for (int c = 0; c < params->ncol; c++)
+					{
+						float d = c == 0 ? q0.x : (c == 1 ? q0.y : (c == 2 ? q0.z : q0.w));
+						dw[c] = d + 0.045f * js_calm(fpx / H * 6.0f + 13.0f * (float)c, fpy / H * 6.0f, 2.5f, 3) * js_smooth(0.05f, 0.0f, d);
+						mw = _fminf(mw, dw[c]);
+					}
+					for (int c = 0; c < params->ncol; c++)
+					{
+						float w = _expf(-(dw[c] - mw) * 90.0f * params->mixPow);
+						cr += params->cols[c * 3] * w;
+						cg += params->cols[c * 3 + 1] * w;
+						cb += params->cols[c * 3 + 2] * w;
+						wt += w;
+					}
+					cr /= wt; cg /= wt; cb /= wt;
+				}
+				float gx = (hg[1] - hg[2]) * H * 0.5f, gy = (hg[3] - hg[4]) * H * 0.5f;
+				float nz = 1.0f / _sqrtf(1.0f + gx * gx + gy * gy);
+				float nx = -gx * nz, ny = -gy * nz;
+				float lx = params->light[0] * 0.70f, ly = params->light[1] * 0.70f, lz = 0.714f;
+				float df = _fmaxf(0.0f, nx * lx + ny * ly + nz * lz);
+				float hl = _sqrtf(lx * lx + ly * ly + (lz + 1.0f) * (lz + 1.0f));
+				float sp = _powf(_fmaxf(0.0f, (nx * lx + ny * ly + nz * (lz + 1.0f)) / hl), 60.0f) * 0.5f * params->shade;
+				float lit = js_mix(1.0f, 0.42f + 0.82f * df, _fminf(params->shade, 1.4f));
+				a *= params->opacity;
+				outc = to_float4(js_clamp(cr * lit + sp) * a, js_clamp(cg * lit + sp) * a, js_clamp(cb * lit + sp) * a, a);
+			}
+		}
+		else if (params->pass == 13)
+		{
+			// put one colour's own distance picture into its channel. imgA = so far, imgB = new, jump = channel
+			float4 a = _tex2DVecN(imgA, u, v, 15);
+			float d = _tex2DVecN(imgB, u, v, 15).x;
+			outc = to_float4(params->jump == 0 ? d : a.x, params->jump == 1 ? d : a.y, params->jump == 2 ? d : a.z, params->jump == 3 ? d : a.w);
+		}
+		else if (params->pass == 11)
+		{
+			// trail: add the subject as it was a while ago. imgA = trail so far, imgB = softened old shape
+			// snap = age, weight, drift x, drift y
+			float4 t = _tex2DVecN(imgA, u, v, 15);
+			float su = u - params->snap[2];
+			float sv = v - params->snap[3];
+			float m = 0.0f;
+			if (su >= 0.0f && su <= 1.0f && sv >= 0.0f && sv <= 1.0f)
+			{
+				float4 c = _tex2DVecN(imgB, su, sv, 15);
+				m = params->readMode == 0 ? c.w : 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+				if (params->invert != 0) m = 1.0f - m;
+				m = js_clamp(m) * params->snap[1];
+			}
+			outc = to_float4(t.x + m, t.y + m * params->snap[0], 0.0f, 1.0f);
+		}
+		else if (params->pass == 12)
+		{
+			// the trail smoke. imgA = trail (amount, amount x age), imgB = subject now
+			float f = 1.0f / params->lump;
+			float N = 0.30f * H;
+			float o1 = params->snap[1] * 3.7f;   // snap[1] = the one fixed seed
+			float z = params->snap[1] * 7.31f + params->tframe * params->churn * 0.08f;
+			// all the smoke drifts at one steady speed and the texture moves at exactly that speed,
+			// so each bit of smoke keeps its look for its whole life. snap[0] = lives since the start
+			float r1 = (fpx - params->side * H * params->snap[0]) / N;
+			float r2 = (fpy - params->rise * H * params->snap[0]) / N;
+			float w1 = js_calm(r1 * 1.3f * f + 31.4f + o1, r2 * 1.3f * f, z, 4) * params->turb;
+			float w2 = js_calm(r1 * 1.3f * f, r2 * 1.3f * f + 77.2f + o1, z + 9.0f, 4) * params->turb;
+			float wa = H * 0.09f;
+			float4 t = _tex2DVecN(imgA, (fpx + w1 * wa) / sw, (fpy + w2 * wa) / sh, 15);
+			if (t.x > 0.00001f)
+			{
+				float age = t.y / t.x;
+				float tx = (r1 + w1 * 0.42f) * 2.6f * f + o1;
+				float ty = (r2 + w2 * 0.42f) * 2.6f * f;
+				float n = js_calm(tx, ty, z, 5);
+				float nl = js_calm(tx + params->light[0] * 0.26f, ty + params->light[1] * 0.26f, z, 5);
+				// the texture only makes it thicker or thinner, it never cuts it off, so old smoke fades to nothing
+				float tex = _expf(n * 1.7f);
+				float o = 1.0f - _expf(-t.x * tex * params->thick * 2.4f);
+				float4 c = _tex2DVecN(imgB, u, v, 15);
+				float m = params->readMode == 0 ? c.w : 0.299f * c.x + 0.587f * c.y + 0.114f * c.z;
+				if (params->invert != 0) m = 1.0f - m;
+				o *= 1.0f - js_clamp(m) * (1.0f - params->over);
+				float lit = 1.0f + params->shade * (-0.10f + (n - nl) * 0.6f);
+				lit = _fmaxf(0.3f, _fminf(1.08f, lit));
+				float k = js_smooth(0.05f, 0.75f, age);
+				float ef = params->opacity;
+				if (params->edgeFade > 0.0f)
+					ef *= js_smooth(0.0f, 1.0f, (_fminf(_fminf(fpx, sw - fpx), _fminf(fpy, sh - fpy)) / H - 0.01f) / params->edgeFade);
+				o *= ef;
+				outc = to_float4(js_mix(params->col1[0], params->col2[0], k) * lit * o, js_mix(params->col1[1], params->col2[1], k) * lit * o,
+					js_mix(params->col1[2], params->col2[2], k) * lit * o, o);
+			}
+		}
+		else
+		{
+			// final: imgA = smoke, imgB = placed background, imgC = placed source picture, imgD = wide blur for the glow
+			float4 s = _tex2DVecN(imgA, u, v, 15);
+			if (params->glow > 0.0f)
+			{
+				float4 g = _tex2DVecN(imgD, u, v, 15);
+				float k = params->glow;
+				if (params->edgeFade > 0.0f) k *= js_smooth(0.0f, 1.0f, (_fminf(_fminf(fpx, sw - fpx), _fminf(fpy, sh - fpy)) / H - 0.01f) / params->edgeFade);
+				float ga = js_clamp(g.w * k * 0.5f);
+				s = to_float4(s.x + g.x * k, s.y + g.y * k, s.z + g.z * k, s.w + ga * (1.0f - s.w));
+			}
+			float4 b = to_float4(0.0f, 0.0f, 0.0f, 0.0f);
+			if (params->hasBack != 0) b = _tex2DVecN(imgB, u, v, 15);
+			if (params->picMode > 0)
+			{
+				float4 p = _tex2DVecN(imgC, u, v, 15);
+				float vis = 1.0f;
+				if (params->picMode > 1)
+				{
+					// appear or vanish in smoky patches
+					float g = js_clamp(0.5f + 0.8f * js_fbm(fpx / H * 7.0f, fpy / H * 7.0f, 4.2f, 4));
+					float t = params->picMode == 2 ? js_clamp((params->picAge - 0.06f) / 0.4f) : js_clamp((params->picAge - 0.01f) / 0.3f);
+					vis = js_smooth(0.0f, 0.3f, t * 1.3f - g);
+					if (params->picMode == 3) vis = 1.0f - vis;
+				}
+				float k = 1.0f - p.w * vis;
+				b = to_float4(p.x * vis + b.x * k, p.y * vis + b.y * k, p.z * vis + b.z * k, p.w * vis + b.w * k);
+			}
+			float q = 1.0f - s.w;
+			outc = to_float4(s.x + b.x * q, s.y + b.y * q, s.z + b.z * q, s.w + b.w * q);
+		}
+		_tex2DVec4Write(dst, x, y, outc);
+	}
+}
+]]
+
+-- ---------------------------------------------------------------------------
+-- Controls
+-- ---------------------------------------------------------------------------
+
+local function ColorInputs(label, id, group, r, g, b)
+	local R = self:AddInput("Red", id .. "Red", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		INP_Default = r, INP_MinScale = 0, INP_MaxScale = 1,
+		ICS_Name = label, CLRC_ShowWheel = false, IC_ControlGroup = group, IC_ControlID = 0,
+	})
+	local G = self:AddInput("Green", id .. "Green", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		INP_Default = g, IC_ControlGroup = group, IC_ControlID = 1,
+	})
+	local B = self:AddInput("Blue", id .. "Blue", {
+		LINKID_DataType = "Number", INPID_InputControl = "ColorControl",
+		INP_Default = b, IC_ControlGroup = group, IC_ControlID = 2,
+	})
+	return R, G, B
+end
+
+local function Slider(label, id, def, lo, hi, minAllowed)
+	return self:AddInput(label, id, {
+		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+		INP_Default = def, INP_MinScale = lo, INP_MaxScale = hi, INP_MinAllowed = minAllowed,
+	})
+end
+
+function Create()
+	-- Smoke -------------------------------------------------------------------
+	self:AddControlPage("Smoke")
+	InLook = self:AddInput("Quick Look", "QuickLook", {
+		LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true,
+		{ CCS_AddString = "Soft Puff", },
+		{ CCS_AddString = "Colour Splash", },
+		{ CCS_AddString = "Powder Explosion", },
+		{ CCS_AddString = "Aimed Spray", },
+		{ CCS_AddString = "Neon Smoke", },
+		{ CCS_AddString = "Rising Steam", },
+		{ CCS_AddString = "Paint Splash", },
+	})
+	InApply = self:AddInput("Use This Look", "UseLook", {
+		LINKID_DataType = "Number", INPID_InputControl = "ButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true,
+	})
+	InMode = self:AddInput("Smoke Type", "SmokeType", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true,
+		{ MBTNC_AddButton = "Single Puff", MBTNCD_ButtonWidth = 0.33, },
+		{ MBTNC_AddButton = "Continuous",  MBTNCD_ButtonWidth = 0.33, },
+		{ MBTNC_AddButton = "Trail",       MBTNCD_ButtonWidth = 0.33, },
+		{ MBTNC_AddButton = "Paint",       MBTNCD_ButtonWidth = 0.33, },
+	})
+	InPos = self:AddInput("Puff Position (no Source)", "PuffPosition", {
+		LINKID_DataType = "Point", INPID_InputControl = "OffsetControl",
+		INPID_PreviewControl = "CrosshairControl", INP_DefaultX = 0.5, INP_DefaultY = 0.45,
+	})
+	InTiming = self:AddInput("Timing", "Timing", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true,
+		{ MBTNC_AddButton = "Life",         MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Start to End", MBTNCD_ButtonWidth = 0.5, },
+	})
+	InStart = Slider("Start Frame", "StartFrame", 8, 0, 200, nil)
+	InEnd = Slider("End Frame", "EndFrame", 128, 0, 200, nil)
+	InStartBtn = self:AddInput("Start at Playhead", "StartAtPlayhead", {
+		LINKID_DataType = "Number", INPID_InputControl = "ButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true, ICD_Width = 0.5,
+	})
+	InEndBtn = self:AddInput("End at Playhead", "EndAtPlayhead", {
+		LINKID_DataType = "Number", INPID_InputControl = "ButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true, ICD_Width = 0.5,
+	})
+	InSpread = Slider("Spread Time (frames)", "SpreadTime", 60, 5, 300, 2)
+	InStreaks = Slider("Streaks", "PaintStreaks", 0.25, 0.0, 1.0, 0)
+	InBursts = self:AddInput("Number of Bursts", "NumberOfBursts", {
+		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+		INP_Default = 1, INP_Integer = true, INP_MinScale = 1, INP_MaxScale = 10, INP_MinAllowed = 1, INP_MaxAllowed = 200,
+	})
+	InGap = Slider("Frames Between Bursts", "BurstGap", 40, 5, 200, 1)
+	InLife = Slider("Life (frames)", "Life", 120, 10, 300, 2)
+	InStop = Slider("Stop After (frames, 0 = never, Continuous)", "StopAfter", 0, 0, 500, 0)
+	InSize = Slider("Size", "Size", 0.6, 0.05, 1.5, 0.01)
+	InThick = Slider("Thickness", "Thickness", 1.0, 0.1, 3.0, 0)
+	InRise = Slider("Rise", "Rise", 0.16, -0.5, 1.0, nil)
+	InSide = Slider("Sideways Drift", "SidewaysDrift", 0.06, -1.0, 1.0, nil)
+	InBreak = Slider("Break Up", "BreakUp", 1.0, 0.0, 2.0, 0)
+	InTurb = Slider("Turbulence", "Turbulence", 1.0, 0.0, 2.5, 0)
+	InChurn = Slider("Churn Speed", "ChurnSpeed", 1.0, 0.0, 4.0, 0)
+	InLump = Slider("Texture Size", "TextureSize", 1.0, 0.3, 3.0, 0.1)
+	InSeed = self:AddInput("Random Seed", "Seed", {
+		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+		INP_Default = 1, INP_Integer = true, INP_MinScale = 0, INP_MaxScale = 100, INP_MinAllowed = 0, INP_MaxAllowed = 500,
+	})
+
+	-- Colour ------------------------------------------------------------------
+	self:AddControlPage("Colour")
+	InColours = self:AddInput("Colours", "ColourMode", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true,
+		{ MBTNC_AddButton = "One Colour",          MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Multi-Colour Splash", MBTNCD_ButtonWidth = 0.5, },
+	})
+	InLoc = self:AddInput("Locations", "Locations", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true, INP_DoNotifyChanged = true,
+		{ MBTNC_AddButton = "Global Location",      MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Individual Locations", MBTNCD_ButtonWidth = 0.5, },
+	})
+	InC1R, InC1G, InC1B = ColorInputs("Start Colour", "StartColour", 3, 0.93, 0.94, 0.97)
+	InC2R, InC2G, InC2B = ColorInputs("End Colour", "EndColour", 4, 0.93, 0.94, 0.97)
+	InNum = self:AddInput("Number of Colours (Splash)", "NumberOfColours", {
+		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+		INP_Default = 4, INP_Integer = true, INP_DoNotifyChanged = true, INP_MinScale = 2, INP_MaxScale = 4, INP_MinAllowed = 2, INP_MaxAllowed = 4,
+	})
+	InSp = {}
+	for i, c in ipairs({
+		-- red, green, blue, position x, y, angle
+		{ 1.0, 0.10, 0.45, 0.22, 0.5, 0 }, { 0.05, 0.60, 1.0, 0.78, 0.5, 180 },
+		{ 1.0, 0.72, 0.05, 0.5, 0.2, 90 }, { 0.45, 0.15, 0.95, 0.5, 0.8, 270 } }) do
+		local R, G, B = ColorInputs("Splash Colour " .. i, "Splash" .. i, 4 + i, c[1], c[2], c[3])
+		local st = Slider("Colour " .. i .. " Start Frame", "Splash" .. i .. "Start", 8, 0, 200, nil)
+		local lf = Slider("Colour " .. i .. " Life (frames)", "Splash" .. i .. "Life", 120, 10, 300, 2)
+		local ps = self:AddInput("Colour " .. i .. " Position", "Splash" .. i .. "Position", {
+			LINKID_DataType = "Point", INPID_InputControl = "OffsetControl",
+			INPID_PreviewControl = "CrosshairControl", INP_DefaultX = c[4], INP_DefaultY = c[5],
+		})
+		local an = Slider("Colour " .. i .. " Angle (0 = right, 90 = up)", "Splash" .. i .. "Angle", c[6], 0, 360, nil)
+		local sp = Slider("Colour " .. i .. " Speed", "Splash" .. i .. "Speed", 1.0, 0.1, 4.0, 0.05)
+		local tr = Slider("Colour " .. i .. " Travel", "Splash" .. i .. "Travel", 0.2, 0.0, 1.5, nil)
+		InSp[i] = { R, G, B, st, lf, ps, an, sp, tr }
+	end
+	InMix = Slider("Colour Separation", "ColourSeparation", 3.0, 1.0, 8.0, 0.5)
+	InSrcCol = Slider("Take Colour From Source", "SourceColour", 0.0, 0.0, 1.0, 0)
+
+	-- Burst -------------------------------------------------------------------
+	self:AddControlPage("Burst")
+	InSpeed = Slider("Burst Speed", "BurstSpeed", 1.0, 0.1, 5.0, 0.05)
+	InForce = Slider("Burst Force", "BurstForce", 0.58, 0.0, 0.95, 0)
+	InGrav = Slider("Gravity", "Gravity", 0.0, 0.0, 1.0, nil)
+	InSplash = Slider("Splash Spread (Multi-Colour)", "SplashSpread", 1.0, 0.0, 2.0, 0)
+	InSpin = Slider("Splash Angle", "SplashAngle", 35, 0, 360, nil)
+	InFan = Slider("Fan (360 = all round, less = aimed)", "SplashFan", 360, 20, 360, 1)
+	InDrops = Slider("Droplets (no Source)", "Droplets", 0.0, 0.0, 1.0, 0)
+	InDropSize = Slider("Droplet Size", "DropletSize", 1.0, 0.2, 4.0, 0.1)
+
+	-- Look --------------------------------------------------------------------
+	self:AddControlPage("Look")
+	InShade = Slider("Light and Shade", "LightAndShade", 1.0, 0.0, 2.0, 0)
+	InLight = Slider("Light Angle", "LightAngle", 130, 0, 360, nil)
+	InGrain = Slider("Powder Grain", "PowderGrain", 0.0, 0.0, 1.0, 0)
+	InGlow = Slider("Glow", "Glow", 0.0, 0.0, 1.5, 0)
+	InGlowSize = Slider("Glow Size", "GlowSize", 60, 5, 200, 1)
+	InOpacity = Slider("Opacity", "Opacity", 1.0, 0.0, 1.0, 0)
+	InSoft = Slider("Softness", "Softness", 1.5, 0.0, 30.0, 0)
+	InEdge = Slider("Frame Edge Fade", "FrameEdgeFade", 0.15, 0.0, 0.5, 0)
+
+	-- Source ------------------------------------------------------------------
+	self:AddControlPage("Source")
+	InFrom = self:AddInput("Smoke Comes From", "SmokeFrom", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true,
+		{ MBTNC_AddButton = "Whole Shape", MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Edge Only",   MBTNCD_ButtonWidth = 0.5, },
+	})
+	InHold = self:AddInput("Burst Shape", "BurstShape", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true,
+		{ MBTNC_AddButton = "Live",          MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Held at Burst", MBTNCD_ButtonWidth = 0.5, },
+	})
+	InOver = Slider("Smoke Over Subject (Trail)", "SmokeOverSubject", 0.15, 0.0, 1.0, 0)
+	InSamples = self:AddInput("Trail Smoothness (Trail)", "TrailSamples", {
+		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
+		INP_Default = 16, INP_Integer = true, INP_MinScale = 12, INP_MaxScale = 40, INP_MinAllowed = 12, INP_MaxAllowed = 60,
+	})
+	InRead = self:AddInput("Read Source From", "ReadSource", {
+		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
+		INP_Default = 0, INP_Integer = true,
+		{ MBTNC_AddButton = "Alpha",      MBTNCD_ButtonWidth = 0.5, },
+		{ MBTNC_AddButton = "Brightness", MBTNCD_ButtonWidth = 0.5, },
+	})
+	InInvert = self:AddInput("Invert Source", "InvertSource", {
+		LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl",
+		INP_Default = 0, INP_Integer = true,
+	})
+	InPic = self:AddInput("Source Picture", "SourcePicture", {
+		LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true,
+		{ CCS_AddString = "Hidden (smoke only)", },
+		{ CCS_AddString = "Shown behind the smoke", },
+		{ CCS_AddString = "Appears out of the smoke", },
+		{ CCS_AddString = "Turns into smoke", },
+	})
+
+	-- Canvas ------------------------------------------------------------------
+	self:AddControlPage("Canvas")
+	InCanvas = self:AddInput("Canvas", "Canvas", {
+		LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
+		INP_Default = 0, INP_Integer = true,
+		{ CCS_AddString = "Comp Size", },
+		{ CCS_AddString = "Horizontal 1920 x 1080", },
+		{ CCS_AddString = "Vertical 1080 x 1920", },
+		{ CCS_AddString = "Same as Background", },
+	})
+
+	-- Image inputs --------------------------------------------------------------
+	InBack = self:AddInput("Background", "Background", {
+		LINKID_DataType = "Image", LINK_Main = 1, INP_Required = false,
+	})
+	InSource = self:AddInput("Source", "Source", {
+		LINKID_DataType = "Image", LINK_Main = 2, INP_Required = false,
+	})
+
+	OutImage = self:AddOutput("Output", "Output", { LINKID_DataType = "Image", LINK_Main = 1, })
+end
+
+-- Quick Looks. Colours, position, start frames and the source are never touched
+-- order: type, colours, size, thickness, rise, sideways, break up, turbulence, texture,
+--        speed, force, gravity, spread, fan, droplets, droplet size, separation, glow, softness, powder grain
+local Looks = {
+	{ 0, 0, 0.60, 1.0, 0.16, 0.06, 1.0, 1.0, 1.0,  1.0, 0.58, 0.00, 1.0, 360, 0.0, 1.0, 3.0, 0.0, 1.5, 0.0 },   -- Soft Puff
+	{ 0, 1, 0.38, 1.4, 0.04, 0.00, 0.8, 1.2, 0.9,  2.5, 0.80, 0.12, 1.0, 360, 0.6, 1.0, 4.0, 0.0, 1.0, 0.0 },   -- Colour Splash
+	{ 0, 1, 0.50, 1.5, 0.00, 0.00, 0.8, 1.0, 1.0,  4.0, 0.82, 0.22, 0.6, 360, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0 },   -- Powder Explosion
+	{ 0, 1, 0.38, 1.5, 0.05, 0.00, 0.9, 1.2, 0.8,  2.5, 0.80, 0.20, 1.6, 100, 0.8, 1.0, 3.5, 0.0, 1.0, 0.0 },   -- Aimed Spray
+	{ 0, 1, 0.45, 0.8, 0.12, 0.04, 0.9, 1.4, 1.3,  1.0, 0.55, 0.00, 0.8, 360, 0.0, 1.0, 1.5, 0.8, 3.0, 0.0 },   -- Neon Smoke
+	{ 1, 0, 0.40, 0.6, 0.45, 0.05, 1.0, 1.1, 1.1,  1.0, 0.58, 0.00, 1.0, 360, 0.0, 1.0, 3.0, 0.0, 3.0, 0.0 },   -- Rising Steam
+	{ 3, 1, 0.38, 1.0, 0.00, 0.00, 1.0, 1.2, 1.0,  1.0, 0.58, 0.00, 1.0, 360, 0.6, 1.0, 4.0, 0.0, 0.0, 0.0 },   -- Paint Splash
+}
+
+local function ApplyLook(time)
+	local look = Looks[math.floor(InLook:GetSource(time).Value + 0.5) + 1]
+	if not look then return end
+	local inputs = { InMode, InColours, InSize, InThick, InRise, InSide, InBreak, InTurb, InLump,
+		InSpeed, InForce, InGrav, InSplash, InFan, InDrops, InDropSize, InMix, InGlow, InSoft, InGrain }
+	for i, inp in ipairs(inputs) do inp:SetSource(Number(look[i]), time) end
+	-- a burst from a moving subject has to keep the outline it went off with
+	if look[1] == 0 then InHold:SetSource(Number(1), time) end
+	-- splash colours still on their untouched start frame follow the main Start Frame,
+	-- otherwise the splash is over before a trimmed clip even begins
+	local main = InStart:GetSource(time).Value
+	for c = 1, 4 do
+		if InSp[c][4]:GetSource(time).Value == 8 then InSp[c][4]:SetSource(Number(main), time) end
+	end
+end
+
+-- playhead buttons
+local function SetTiming(isEnd, time)
+	local function get(i) return i:GetSource(time).Value end
+	local here = math.floor(((self.Comp and self.Comp.CurrentTime) or time) + 0.5)
+	local first = get(InSp[1][4])
+	for c = 2, 4 do first = math.min(first, get(InSp[c][4])) end
+	if isEnd then
+		-- coming from Life timing, a splash starts where its first colour did
+		if get(InTiming) < 0.5 and get(InColours) > 0.5 and math.floor(get(InMode) + 0.5) ~= 2 then InStart:SetSource(Number(first), time) end
+		InEnd:SetSource(Number(math.max(here, get(InStart) + 4)), time)
+		InTiming:SetSource(Number(1), time)
+	else
+		local length = math.max(4, get(InEnd) - get(InStart))
+		InStart:SetSource(Number(here), time)
+		for c = 1, 4 do InSp[c][4]:SetSource(Number(get(InSp[c][4]) - first + here), time) end
+		if get(InEnd) <= here then InEnd:SetSource(Number(here + length), time) end
+	end
+end
+
+-- show only the controls that do something for the chosen smoke type and colour mode
+function NotifyChanged(inp, param, time)
+	if inp and param and inp == InApply then
+		-- let the button spring back, or the next press would do nothing
+		if param.Value > 0.5 then ApplyLook(time) inp:SetSource(Number(0), time) end
+		return
+	end
+	if inp and param and (inp == InStartBtn or inp == InEndBtn) then
+		if param.Value > 0.5 then SetTiming(inp == InEndBtn, time) inp:SetSource(Number(0), time) end
+		return
+	end
+	if inp and param and (inp == InMode or inp == InTiming or inp == InColours or inp == InNum or inp == InLoc) then
+		if inp == InMode then TypeNow = math.floor(param.Value + 0.5)
+		elseif inp == InTiming then IsWindow = param.Value > 0.5
+		elseif inp == InColours then IsSplash = param.Value > 0.5
+		elseif inp == InLoc then IsOwn = param.Value > 0.5
+		else NumSplash = math.floor(param.Value + 0.5) end
+		local kind = TypeNow or 0   -- 0 single puff, 1 continuous, 2 trail, 3 paint
+		local paint = kind == 3
+		local trail = kind == 2
+		local multi, num = (IsSplash or false) and not trail, NumSplash or 4
+		local own = multi and (IsOwn or false)
+		local function show(list, on)
+			for _, i in ipairs(list) do i:SetAttrs({ IC_Visible = on, PC_Visible = on }) end
+		end
+		show({ InC1R, InC1G, InC1B, InC2R, InC2G, InC2B }, not multi)
+		local win = IsWindow or false
+		show({ InStart }, win or not multi)
+		show({ InLife }, not multi and not paint and (kind ~= 0 or not win))
+		show({ InSpread, InStreaks }, paint)
+		show({ InEnd }, win)
+		show({ InLoc, InNum, InMix }, multi)
+		show({ InSplash }, multi and not paint)
+		show({ InPos }, not own and not trail)
+		show({ InSpin, InFan }, not own and not trail and (multi or kind == 0 or paint))
+		show({ InColours }, not trail)
+		show({ InBreak, InFrom, InSrcCol, InGrav }, not trail and not paint)
+		show({ InSpeed, InForce }, kind == 0)
+		show({ InDrops }, kind == 0 or paint)
+		show({ InDropSize }, not trail)
+		show({ InGrain }, not trail and not paint)
+		show({ InStop }, kind == 1 or trail)
+		show({ InHold, InBursts }, kind == 0)
+		show({ InGap }, kind == 0 and not win)
+		show({ InOver, InSamples }, trail)
+		-- these work in every type
+		show({ InSize, InThick, InTurb, InSeed, InShade, InLight, InGlow, InGlowSize, InOpacity, InSoft, InCanvas }, true)
+		show({ InRise, InSide, InChurn, InLump, InEdge, InRead, InInvert, InPic }, not paint)
+		for k = 1, 4 do
+			for j = 1, 9 do show({ InSp[k][j] }, multi and k <= num and (j <= 5 or own) and not (j == 5 and (paint or (win and kind == 0))) and not (paint and j >= 8)) end
+		end
+	end
+end
+
+-- ---------------------------------------------------------------------------
+-- Process
+-- ---------------------------------------------------------------------------
+
+local function RunKernel(req, params, pass, inputs, dst, blank)
+	local node = DVIPComputeNode(req, "SmokeKernel", SmokeSource, "SmokeParams", SmokeParams)
+	if not node then print("JW_Smoke_Effect_Claude: could not create GPU node") return false end
+	local p = node:GetParamBlock(SmokeParams)
+	for k, v in pairs(params) do
+		if type(v) == "table" then
+			for i = 1, #v do p[k][i - 1] = v[i] end
+		else
+			p[k] = v
+		end
+	end
+	p.pass = pass
+	node:SetParamBlock(p)
+	node:AddSampler("RowSampler", TEX_FILTER_MODE_LINEAR, TEX_ADDRESS_MODE_CLAMP, TEX_NORMALIZED_COORDS_TRUE)
+	for _, n in ipairs({ "A", "B", "C", "D" }) do
+		node:AddInput("img" .. n, inputs[n] or blank)
+	end
+	node:AddOutput("dst", dst)
+	local ok = node:RunSession(req)
+	if not ok then
+		print("JW_Smoke_Effect_Claude: GPU kernel failed (pass " .. tostring(pass) .. ")")
+		dump(node:GetErrorLog())
+	end
+	return ok
+end
+
+-- one-channel images (Fusion's own masks) have depths 1 to 4
+local function IsSingle(img)
+	return (img.Depth >= 1 and img.Depth <= 4) and 1 or 0
+end
+
+function Process(req)
+	local background = InBack:GetValue(req)
+	local source = InSource:GetValue(req)
+
+	local w = math.floor(Width / Scale + 0.5)
+	local h = math.floor(Height / Scale + 0.5)
+	local canvas = math.floor(InCanvas:GetValue(req).Value + 0.5)
+	if canvas == 1 then w, h = 1920, 1080
+	elseif canvas == 2 then w, h = 1080, 1920
+	elseif canvas == 3 and background then w, h = background.Width, background.Height end
+
+	local attrs = {
+		IMG_Document = self.Comp,
+		{ IMG_Channel = "Red", }, { IMG_Channel = "Green", }, { IMG_Channel = "Blue", }, { IMG_Channel = "Alpha", },
+		IMG_Width = w,
+		IMG_Height = h,
+		IMG_XScale = XAspect,
+		IMG_YScale = YAspect,
+		IMAT_OriginalWidth = w,
+		IMAT_OriginalHeight = h,
+		IMG_Quality = not req:IsQuick(),
+		IMG_MotionBlurQuality = not req:IsNoMotionBlur(),
+		IMG_Depth = 8,   -- 32-bit float: the distance passes need it
+	}
+	if not req:IsStampOnly() then attrs.IMG_ProxyScale = 1 end
+
+	if req:IsPreCalc() then
+		local pre = Image(attrs)
+		OutImage:Set(req, Image({ IMG_Like = pre, IMG_NoData = true }))
+		return
+	end
+
+	local function val(inp) return inp:GetValue(req).Value end
+	local function int(inp) return math.floor(inp:GetValue(req).Value + 0.5) end
+
+	local blank = Image(attrs)
+	blank:Fill(Pixel({ R = 0, G = 0, B = 0, A = 0 }))
+
+	local px = math.max(w, h) / 1920
+	local pos = InPos:GetValue(req)
+	local start, life = val(InStart), math.max(2, val(InLife))
+	local seed = int(InSeed)
+	local churn = val(InChurn)
+	local ang = val(InLight) * math.pi / 180
+
+	-- every colour keeps its own clock
+	local multi = int(InColours) == 1
+	local ncol = multi and math.max(2, math.min(4, int(InNum))) or 1
+	local starts, lives = { start }, { life }
+	if multi then
+		for c = 1, ncol do
+			starts[c] = val(InSp[c][4])
+			lives[c] = math.max(2, val(InSp[c][5]))
+		end
+	end
+
+	-- Start to End: everything has gone by End Frame
+	local window, windowStop = nil, nil
+	local bursts = int(InMode) == 0 and math.max(1, int(InBursts)) or 1
+	local gap = math.max(1, val(InGap))
+	local paint = int(InMode) == 3
+	if int(InTiming) == 1 and not paint then
+		window = math.max(4, val(InEnd) - start)
+		local kind = int(InMode)
+		local first = starts[1]
+		for c = 2, ncol do first = math.min(first, starts[c]) end
+		local longest, latest = 0, 0
+		-- each burst overlaps half of the next one, and the last ends on End Frame
+		local each = window * 2 / (bursts + 1)
+		gap = each / 2
+		for c = 1, ncol do
+			local wait = math.min(starts[c] - first, math.max(0, (kind == 0 and each or window) - 2))
+			starts[c] = start + wait
+			if kind == 0 then lives[c] = math.max(2, each - wait)
+			else lives[c] = math.max(2, math.min(lives[c], (window - wait) * (kind == 1 and 0.35 or 0.6))) end
+			longest, latest = math.max(longest, lives[c]), math.max(latest, wait)
+		end
+		if kind == 0 then life = each else life = math.max(2, math.min(life, window * (kind == 1 and 0.35 or 0.6))) end
+		if kind == 2 then longest, latest = life, 0 end
+		if kind ~= 0 then windowStop = math.max(1, window - longest - latest) end
+	end
+
+	-- single puff = one layer. Continuous = three overlapping puffs that keep starting again
+	local ages, seeds, frames = {}, {}, {}
+	for i = 1, 16 do ages[i], seeds[i], frames[i] = 0, seed, 0 end
+	local single = int(InMode) == 0
+	local layers = single and 1 or 3
+	local stop = val(InStop)
+	if windowStop then stop = stop > 0 and math.min(stop, windowStop) or windowStop end
+	-- bursts: each one alive now gets its own layer, oldest at the back
+	local born = {}
+	if single then
+		local firstStart, lastEnd = starts[1], starts[1] + lives[1]
+		for c = 2, ncol do firstStart, lastEnd = math.min(firstStart, starts[c]), math.max(lastEnd, starts[c] + lives[c]) end
+		-- never more than four at once
+		gap = math.max(gap, (lastEnd - firstStart) / 4)
+		local now = req.Time - firstStart
+		local b1 = math.max(0, math.floor((now - (lastEnd - firstStart)) / gap) + 1)
+		local b2 = math.min(bursts - 1, math.ceil(now / gap) - 1)
+		if b2 - b1 > 3 then b1 = b2 - 3 end
+		for b = b1, b2 do
+			local k = #born
+			born[k + 1] = b * gap
+			for c = 1, ncol do
+				local t = req.Time - starts[c] - b * gap
+				local id = k * 4 + c
+				ages[id], frames[id], seeds[id] = math.max(0, math.min(1, t / lives[c])), math.max(0, t), seed + b * 7
+			end
+		end
+		layers = math.max(1, #born)
+	end
+	for c = 1, ncol do
+		local since, life = req.Time - starts[c], lives[c]
+		if not single then
+			local list = {}
+			for i = 0, 2 do
+				local t = since - i * life / 3
+				if t > 0 then
+					local cycle = math.floor(t / life)
+					local born = cycle * life + i * life / 3
+					if stop <= 0 or born < stop then
+						list[#list + 1] = { t / life - cycle, seed + 1 + i * 11 + (cycle % 40) * 5, t - cycle * life }
+					end
+				end
+			end
+			-- oldest at the back
+			table.sort(list, function(a, b) return a[1] > b[1] end)
+			for i, l in ipairs(list) do
+				local id = (i - 1) * 4 + c
+				ages[id], seeds[id], frames[id] = l[1], l[2], l[3]
+			end
+		end
+	end
+
+	-- the source picture follows the first colour to start
+	local first = 1
+	for c = 2, ncol do if starts[c] < starts[first] then first = c end end
+	local picAge = math.max(0, math.min(1, (req.Time - starts[first]) / lives[first]))
+
+	local cols = {}
+	for i = 1, 4 do for j = 1, 3 do cols[#cols + 1] = val(InSp[i][j]) end end
+
+	-- where each colour starts, which way it goes and how fast
+	local own = multi and int(InLoc) == 1
+	local ctrs, angs, spds, travs = {}, {}, {}, {}
+	local fan = math.max(1, math.min(360, val(InFan)))
+	for c = 1, 4 do
+		local p, a, sp, tr = pos, 0, 1, 0
+		if own then
+			p = InSp[c][6]:GetValue(req)
+			a, sp, tr = val(InSp[c][7]), val(InSp[c][8]), val(InSp[c][9])
+		else
+			-- a full fan goes all round, a narrow one is centred on the splash angle
+			a = val(InSpin) + fan * (c - 1) / ncol - (1 - fan / 360) * fan * (ncol - 1) / ncol * 0.5
+		end
+		ctrs[c * 2 - 1], ctrs[c * 2] = p.X, p.Y
+		angs[c] = a * math.pi / 180
+		spds[c] = val(InSpeed) * math.max(0.05, sp)
+		travs[c] = tr
+	end
+	local room = fan * math.pi / 180
+	if own then room = 1.3 elseif multi then room = math.min(1.7, room / ncol + 0.35) end
+
+	local params = {
+		ncol = ncol,
+		cols = cols,
+		splash = val(InSplash),
+		angs = angs,
+		ctrs = ctrs,
+		spds = spds,
+		travs = travs,
+		room = room,
+		mixPow = val(InMix),
+		force = math.min(0.95, val(InForce)),
+		gravity = val(InGrav),
+		drops = math.min(1, val(InDrops)),
+		dropSize = val(InDropSize),
+		glow = 0,
+		size = { w, h },
+		single = 0,
+		readMode = int(InRead),
+		invert = int(InInvert),
+		edgeOnly = int(InFrom),
+		jump = 1,
+		scl = { 1, 1 },
+		rad = 1,
+		hasSource = source and 1 or 0,
+		hasBack = background and 1 or 0,
+		layers = layers,
+		burst = single and 1 or 0,
+		byLayer = 0,
+		ages = ages,
+		seeds = seeds,
+		frames = frames,
+		psize = val(InSize),
+		reach = source and 0.45 or 1,
+		thick = val(InThick),
+		rise = val(InRise),
+		side = val(InSide),
+		breakUp = val(InBreak),
+		turb = val(InTurb),
+		-- a held burst keeps its pattern: the colours fly out and fade instead of reshuffling
+		churn = churn * 0.012 * ((source and single and int(InHold) == 1) and 0.1 or 1),
+		lump = val(InLump),
+		col1 = { val(InC1R), val(InC1G), val(InC1B) },
+		col2 = { val(InC2R), val(InC2G), val(InC2B) },
+		srcCol = source and val(InSrcCol) or 0,
+		shade = val(InShade),
+		light = { math.cos(ang), math.sin(ang) },
+		edgeFade = val(InEdge),
+		opacity = val(InOpacity),
+		picMode = source and int(InPic) or 0,
+		picAge = picAge,
+		snap = { 0, 0, 0, 0 },
+		over = math.min(1, val(InOver)),
+		tframe = req.Time - start,
+	}
+	local paintFade = 1
+	params.fanRoom = 0
+	params.streaks = val(InStreaks)
+	params.grain = math.max(0, math.min(1, val(InGrain)))
+	if paint then
+		-- every colour has its own clock, counted in Spread Times. The paint then stays where it landed
+		local spread = math.max(2, val(InSpread))
+		local first = starts[1]
+		for c = 2, ncol do first = math.min(first, starts[c]) end
+		local win = int(InTiming) == 1
+		for i = 1, 16 do ages[i], seeds[i] = 0, seed end
+		for c = 1, ncol do
+			local from = win and (start + starts[c] - first) or starts[c]
+			-- flows for the whole Spread Time, then stops for good
+			local x = math.max(0, math.min(1, (req.Time - from) / spread))
+			ages[c] = 1.7 * (0.45 * x + 0.55 * x * x)
+		end
+		if win then
+			-- fades away over the last part, gone by End Frame
+			local length = math.max(4, val(InEnd) - start)
+			paintFade = math.max(0, math.min(1, (start + length - req.Time) / math.max(2, math.min(30, length * 0.2))))
+		end
+		params.opacity = params.opacity * paintFade
+		local fanAll = fan * math.pi / 180
+		params.fanRoom = own and 1.6 or (multi and fanAll / ncol * 1.22 or fanAll)
+	end
+	local trail = source and int(InMode) == 2
+
+	local failed = false
+	local function run(pass, inputs)
+		if failed then return blank end
+		local out = Image(attrs)
+		if not RunKernel(req, params, pass, inputs, out, blank) then failed = true return blank end
+		return out
+	end
+	local function blur(img, radius)
+		params.rad = radius
+		return run(6, { A = run(5, { A = img }) })
+	end
+	local function place(img, fill)
+		local s = fill and math.max(w / img.Width, h / img.Height) or math.min(w / img.Width, h / img.Height)
+		params.scl = { w / (img.Width * s), h / (img.Height * s) }
+		params.single = IsSingle(img)
+		local out = run(0, { A = img })
+		params.single = 0
+		return out
+	end
+
+	local alive = false
+	for i = 1, 16 do if ages[i] > 0 and ages[i] < 1 then alive = true end end
+
+	-- trail: gather where the subject was over the last Life frames, at half size
+	local function buildTrail()
+		local count = math.max(12, int(InSamples))
+		local H = math.min(w, h)
+		local lw, lh = math.floor(w / 2), math.floor(h / 2)
+		local fullAttrs = attrs
+		local low = {}
+		for k, v in pairs(attrs) do low[k] = v end
+		low.IMG_Width, low.IMG_Height, low.IMAT_OriginalWidth, low.IMAT_OriginalHeight = lw, lh, lw, lh
+		attrs = low
+		params.size = { lw, lh }
+		local acc = blank
+		local function sm(e0, e1, x) x = math.max(0, math.min(1, (x - e0) / (e1 - e0))) return x * x * (3 - 2 * x) end
+		-- every puff is born at a fixed moment and stays that puff for its whole life. It eases in and out,
+		-- so nothing pops when a new one starts or an old one ends
+		local step = life / count
+		local since = req.Time - start
+		for k = math.max(0, math.ceil((since - life) / step)), math.floor(since / step) do
+			local born = math.floor(start + k * step + 0.5)
+			local a = (req.Time - born) / life
+			if a > 0 and a < 1 and (stop <= 0 or born - start < stop) then
+				local img = InSource:GetSource(born, req:GetFlags())
+				if img then
+					local weight = sm(0, 0.12, a) * (1 - a) ^ 1.6 * step / 30
+					local soft = blur(place(img, false), H * 0.5 * val(InSize) * (0.09 + 0.26 * a))
+					params.snap = { a, weight, val(InSide) * H * a / w, val(InRise) * H * a / h }
+					acc = run(11, { A = acc, B = soft })
+				end
+			end
+		end
+		attrs = fullAttrs
+		params.size = { w, h }
+		params.snap = { since / life, seed, 0, 0 }
+		return acc
+	end
+
+	local placed, dist, srcColour, smoke = blank, blank, blank, blank
+	if source then placed = place(source, false) end
+	if paint then
+		alive = false
+		for c = 1, ncol do if ages[c] > 0 then alive = true end end
+		if paintFade <= 0 then alive = false end
+		if alive then
+			smoke = run(15, { A = run(14, {}) })
+			local soft = val(InSoft) * px
+			if soft > 0.3 then smoke = blur(smoke, soft) end
+		end
+	elseif trail then
+		alive = req.Time >= start
+		if alive then
+			local gathered = buildTrail()
+			smoke = run(12, { A = gathered, B = placed })
+			local soft = val(InSoft) * px
+			if soft > 0.3 then smoke = blur(smoke, soft) end
+		end
+	elseif alive then
+		if source then
+			local function reachOf(shape)
+				local near = run(1, { A = shape })
+				local jump = 1
+				while jump * 2 < math.max(w, h) do jump = jump * 2 end
+				while jump >= 1 do
+					params.jump = jump
+					near = run(2, { A = near })
+					jump = math.floor(jump / 2)
+				end
+				return run(3, { A = near }), near
+			end
+			local shape, near = placed, nil
+			if single and int(InHold) == 1 then
+				-- the outline as it was when each colour went off
+				local function shapeAt(t)
+					local img = InSource:GetSource(math.floor(t + 0.5), req:GetFlags())
+					return img and place(img, false) or placed
+				end
+				shape = shapeAt(starts[1] + (born[1] or 0))
+				dist, near = reachOf(shape)
+				if bursts > 1 then
+					-- every burst keeps the outline from its own moment
+					params.byLayer = 1
+					for k = 2, #born do
+						local own = reachOf(shapeAt(starts[1] + born[k]))
+						params.jump = k - 1
+						dist = run(13, { A = dist, B = own })
+					end
+				end
+				for c = 2, ncol do
+					if bursts == 1 and starts[c] ~= starts[1] and req.Time > starts[c] then
+						local own = reachOf(shapeAt(starts[c]))
+						params.jump = c - 1
+						dist = run(13, { A = dist, B = own })
+					end
+				end
+			else
+				dist, near = reachOf(shape)
+			end
+			if params.srcCol > 0 then srcColour = blur(run(4, { A = near, B = shape }), 14 * px) end
+		end
+		smoke = run(7, { A = dist, B = srcColour })
+		local soft = val(InSoft) * px
+		if soft > 0.3 then smoke = blur(smoke, soft) end
+	end
+
+	local back = blank
+	if background then back = place(background, true) end
+	local halo = blank
+	if alive and val(InGlow) > 0 then
+		-- two rounds, so the wide blur stays smooth
+		local gs = val(InGlowSize) * px
+		halo = blur(blur(smoke, gs), gs * 0.5)
+		params.glow = val(InGlow)
+	end
+	local out = run(8, { A = smoke, B = back, C = placed, D = halo })
+	if failed then OutImage:Set(req, nil) return end
+	OutImage:Set(req, out)
+	collectgarbage()
+end
