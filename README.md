@@ -51,5 +51,6 @@ The fuses are shared as they are, with no support or updates. You are welcome to
 ## Notes
 
 - Fuses are free to use, including in commercial work.
+- **You may not sell the fuses themselves**, changed or unchanged, on their own or as part of a paid pack.
 - The Pencil Sketch fuse's Magic Mask input requires Resolve Studio (Magic Mask is a Studio feature).
 - Every fuse is deterministic: the same settings always produce the same result, frame for frame.
