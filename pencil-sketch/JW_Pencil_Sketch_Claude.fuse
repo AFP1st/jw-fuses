@@ -21,6 +21,9 @@ All pixel sizes are measured on a 1920 frame and scale with the output.
 
 Install: copy into your Fuses folder and restart Resolve.
   Resolve (Windows): %APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses\
+
+Created by John Watson - RTS Watson on YouTube: https://www.youtube.com/@RTSWatson
+Free to use, also in paid work. Not to be sold.
 --]]--
 
 FuRegisterClass("JW_Pencil_Sketch_Claude", CT_SourceTool, {
@@ -28,6 +31,8 @@ FuRegisterClass("JW_Pencil_Sketch_Claude", CT_SourceTool, {
 	REGS_Category          = "Fuses",
 	REGS_OpIconString      = "JWP",
 	REGS_OpDescription     = "Pencil sketch with drawn edges, on paper",
+	REGS_Company           = "John Watson - RTS Watson",
+	REGS_URL               = "https://www.youtube.com/@RTSWatson",
 	REG_NoObjMatCtrls      = true,
 	REG_NoMotionBlurCtrls  = true,
 	REG_Source_GlobalCtrls = true,
@@ -572,7 +577,7 @@ local function ColorInputs(label, id, group, r, g, b)
 	return R, G, B
 end
 
-local function Slider(label, id, def, lo, hi, minAllowed)
+local function Slider(label, id, def, lo, hi, minAllowed) -- John Watson
 	return self:AddInput(label, id, {
 		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
 		INP_Default = def, INP_MinScale = lo, INP_MaxScale = hi, INP_MinAllowed = minAllowed,
@@ -604,6 +609,7 @@ function Create()
 		{ MBTNC_AddButton = "Fill Canvas", MBTNCD_ButtonWidth = 0.5, },
 	})
 	InSize = Slider("Picture Size", "PictureSize", 1.0, 0.1, 3.0, 0.01)
+	InSize:SetAttrs({ INP_DoNotifyChanged = true })
 	InPos = self:AddInput("Picture Position", "PicturePosition", {
 		LINKID_DataType = "Point", INPID_InputControl = "OffsetControl",
 		INPID_PreviewControl = "CrosshairControl", INP_DefaultX = 0.5, INP_DefaultY = 0.5,
@@ -615,6 +621,11 @@ function Create()
 	})
 
 	-- Pencil ------------------------------------------------------------------
+	InCredit = self:AddInput("Created by John Watson - RTS Watson", "CreditLabel", {
+		LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+		INP_External = false, INP_Passive = true,
+	})
+
 	self:AddControlPage("Pencil")
 	InSharp = Slider("Sharpness", "Sharpness", 1.0, 0.0, 4.0, 0.0)
 	InInk = Slider("Ink Strength", "InkStrength", 1.3, 0.2, 4.0, 0.05)
@@ -747,7 +758,7 @@ local function RunKernel(req, params, pass, inputs, dst, blank)
 end
 
 -- one-channel images (Fusion's own masks) have depths 1 to 4
-local function IsSingle(img)
+local function IsSingle(img) -- John Watson, RTS Watson
 	return (img.Depth >= 1 and img.Depth <= 4) and 1 or 0
 end
 
@@ -757,7 +768,24 @@ local function CopyAttrs(t)
 	return c
 end
 
-function Process(req)
+-- fills in the Comments box on the Settings tab, once, if it is empty
+local commentsDone = false
+local function FillComments()
+	if commentsDone then return end
+	local box = self:FindInput("Comments")
+	if not box then return end
+	commentsDone = true
+	local now = box:GetSource(0)
+	if now == nil or now.Value == nil or now.Value == "" then
+		box:SetSource(Text("Created by John Watson - RTS Watson\nhttps://www.youtube.com/@RTSWatson\nFree to use, also in paid work. Not to be sold."), 0)
+	end
+end
+
+function NotifyChanged(inp, param, time)
+	FillComments()
+end
+
+function Process(req) -- John Watson
 	local picture = InPicture:GetValue(req)
 	local background = InBackground:GetValue(req)
 	local paper = InPaper:GetValue(req)
