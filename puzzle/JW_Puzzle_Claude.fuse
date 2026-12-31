@@ -2,6 +2,9 @@
 JW_Puzzle_Claude v7
 Wavy jigsaw pieces with 3D tilt, back colour, line colour, solid thickness, bevel, drop shadow
 and optional picture alpha (for PNGs with transparency). GPU.
+
+Created by John Watson - RTS Watson on YouTube: https://www.youtube.com/@RTSWatson
+Free to use, also in paid work. Not to be sold.
 --]]--
 
 FuRegisterClass("JW_Puzzle_Claude", CT_Tool, {
@@ -9,6 +12,8 @@ FuRegisterClass("JW_Puzzle_Claude", CT_Tool, {
     REGS_Category = "Fuses",
     REGS_OpIconString = "JWP",
     REGS_OpDescription = "Wavy jigsaw pieces with solid thickness that scatter and assemble.",
+    REGS_Company = "John Watson - RTS Watson",
+    REGS_URL = "https://www.youtube.com/@RTSWatson",
     REG_Fuse_NoEdit = false,
     REG_Fuse_NoReload = false,
     REG_SupportsDoD = false,
@@ -451,7 +456,7 @@ local function Num(id, name, def, lo, hi, isInt)
     return self:AddInput(name, id, t)
 end
 
-local function Chk(id, name, def)
+local function Chk(id, name, def) -- John Watson
     return self:AddInput(name, id, {
         LINKID_DataType = "Number", INPID_InputControl = "CheckboxControl",
         INP_Default = def, INP_Integer = true,
@@ -474,8 +479,9 @@ local function Col(idBase, nameBase, group, r, g, b)
     return ir, ig, ib
 end
 
-function Create()
+function Create() -- John Watson, RTS Watson
     InAssemble = Num("Assemble", "Assemble", 1, 0, 1)
+    InAssemble:SetAttrs({ INP_DoNotifyChanged = true })
     InCols     = Num("Cols", "Columns", 6, 2, 24, true)
     InRows     = Num("Rows", "Rows", 4, 2, 24, true)
     InSeed     = Num("Seed", "Seed", 1, 0, 1000, true)
@@ -511,6 +517,11 @@ function Create()
     InPersp      = Num("Persp", "Perspective", 2.0, 1, 6)
     InBackR, InBackG, InBackB = Col("Back", "Back Colour", 1, 0.15, 0.15, 0.18)
 
+    InCredit = self:AddInput("Created by John Watson - RTS Watson", "CreditLabel", {
+        LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+        INP_External = false, INP_Passive = true,
+    })
+
     InImage = self:AddInput("Input", "Input", {
         LINKID_DataType = "Image",
         LINK_Main = 1,
@@ -521,7 +532,24 @@ function Create()
     })
 end
 
-function Process(req)
+-- fills in the Comments box on the Settings tab, once, if it is empty
+local commentsDone = false
+local function FillComments()
+    if commentsDone then return end
+    local box = self:FindInput("Comments")
+    if not box then return end
+    commentsDone = true
+    local now = box:GetSource(0)
+    if now == nil or now.Value == nil or now.Value == "" then
+        box:SetSource(Text("Created by John Watson - RTS Watson\nhttps://www.youtube.com/@RTSWatson\nFree to use, also in paid work. Not to be sold."), 0)
+    end
+end
+
+function NotifyChanged(inp, param, time)
+    FillComments()
+end
+
+function Process(req) -- John Watson
     local img = InImage:GetValue(req)
     local w = img.Width
     local h = img.Height
