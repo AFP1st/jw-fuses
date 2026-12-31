@@ -46,6 +46,9 @@ Sizes are measured against the frame, so it looks the same at any resolution.
 
 Install: copy into your Fuses folder and restart Resolve.
   Resolve (Windows): %APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses\
+
+Created by John Watson - RTS Watson on YouTube: https://www.youtube.com/@RTSWatson
+Free to use, also in paid work. Not to be sold.
 --]]--
 
 FuRegisterClass("JW_Smoke_Effect_Claude", CT_SourceTool, {
@@ -53,6 +56,8 @@ FuRegisterClass("JW_Smoke_Effect_Claude", CT_SourceTool, {
 	REGS_Category          = "Fuses",
 	REGS_OpIconString      = "JWS",
 	REGS_OpDescription     = "Smoke puff from a point, text, mask or edge",
+	REGS_Company           = "John Watson - RTS Watson",
+	REGS_URL               = "https://www.youtube.com/@RTSWatson",
 	REG_NoObjMatCtrls      = true,
 	REG_NoMotionBlurCtrls  = true,
 	REG_Source_GlobalCtrls = true,
@@ -846,7 +851,7 @@ local function ColorInputs(label, id, group, r, g, b)
 	return R, G, B
 end
 
-local function Slider(label, id, def, lo, hi, minAllowed)
+local function Slider(label, id, def, lo, hi, minAllowed) -- John Watson
 	return self:AddInput(label, id, {
 		LINKID_DataType = "Number", INPID_InputControl = "SliderControl",
 		INP_Default = def, INP_MinScale = lo, INP_MaxScale = hi, INP_MinAllowed = minAllowed,
@@ -922,6 +927,11 @@ function Create()
 	})
 
 	-- Colour ------------------------------------------------------------------
+	InCredit = self:AddInput("Created by John Watson - RTS Watson", "CreditLabel", {
+		LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+		INP_External = false, INP_Passive = true,
+	})
+
 	self:AddControlPage("Colour")
 	InColours = self:AddInput("Colours", "ColourMode", {
 		LINKID_DataType = "Number", INPID_InputControl = "MultiButtonControl",
@@ -1092,7 +1102,21 @@ local function SetTiming(isEnd, time)
 end
 
 -- show only the controls that do something for the chosen smoke type and colour mode
+-- fills in the Comments box on the Settings tab, once, if it is empty
+local commentsDone = false
+local function FillComments()
+	if commentsDone then return end
+	local box = self:FindInput("Comments")
+	if not box then return end
+	commentsDone = true
+	local now = box:GetSource(0)
+	if now == nil or now.Value == nil or now.Value == "" then
+		box:SetSource(Text("Created by John Watson - RTS Watson\nhttps://www.youtube.com/@RTSWatson\nFree to use, also in paid work. Not to be sold."), 0)
+	end
+end
+
 function NotifyChanged(inp, param, time)
+	FillComments()
 	if inp and param and inp == InApply then
 		-- let the button spring back, or the next press would do nothing
 		if param.Value > 0.5 then ApplyLook(time) inp:SetSource(Number(0), time) end
@@ -1176,11 +1200,11 @@ local function RunKernel(req, params, pass, inputs, dst, blank)
 end
 
 -- one-channel images (Fusion's own masks) have depths 1 to 4
-local function IsSingle(img)
+local function IsSingle(img) -- John Watson, RTS Watson
 	return (img.Depth >= 1 and img.Depth <= 4) and 1 or 0
 end
 
-function Process(req)
+function Process(req) -- John Watson
 	local background = InBack:GetValue(req)
 	local source = InSource:GetValue(req)
 
