@@ -12,6 +12,9 @@ v2.2: smoke keeps rising from freshly charred areas and lingers after the burn (
 
 Install: copy into your Fuses folder (replace the old JW_Burnaway_Claude file) and restart Resolve.
   Resolve (Windows): %APPDATA%\Blackmagic Design\DaVinci Resolve\Support\Fusion\Fuses\
+
+Created by John Watson - RTS Watson on YouTube: https://www.youtube.com/@RTSWatson
+Free to use, also in paid work. Not to be sold.
 --]]--
 
 FuRegisterClass("JW_Burnaway_Claude", CT_SourceTool, {
@@ -19,6 +22,8 @@ FuRegisterClass("JW_Burnaway_Claude", CT_SourceTool, {
 	REGS_Category          = "Fuses",
 	REGS_OpIconString      = "JWB",
 	REGS_OpDescription     = "Burn away text or a logo",
+	REGS_Company           = "John Watson - RTS Watson",
+	REGS_URL               = "https://www.youtube.com/@RTSWatson",
 	REG_NoObjMatCtrls      = true,
 	REG_NoMotionBlurCtrls  = true,
 	REG_Source_GlobalCtrls = true,
@@ -571,6 +576,11 @@ function Create()
 	InBgTopR, InBgTopG, InBgTopB = ColorInputs("Background Colour", "BgTop", 4, 0.0, 0.0, 0.0)
 	InBgBotR, InBgBotG, InBgBotB = ColorInputs("Gradient Bottom Colour", "BgBottom", 5, 0.30, 0.07, 0.02)
 
+	InCredit = self:AddInput("Created by John Watson - RTS Watson", "CreditLabel", {
+		LINKID_DataType = "Text", INPID_InputControl = "LabelControl",
+		INP_External = false, INP_Passive = true,
+	})
+
 	self:AddControlPage("Look")
 	InDirection = self:AddInput("Burn From", "BurnFrom", {
 		LINKID_DataType = "Number", INPID_InputControl = "ComboControl",
@@ -667,13 +677,27 @@ function Create()
 	OutImage = self:AddOutput("Output", "Output", { LINKID_DataType = "Image", LINK_Main = 1, })
 end
 
-local function setVisible(list, vis)
+local function setVisible(list, vis) -- John Watson
 	for _, inp in ipairs(list) do
 		if inp then inp:SetAttrs({ IC_Visible = vis, PC_Visible = vis }) end
 	end
 end
 
+-- fills in the Comments box on the Settings tab, once, if it is empty
+local commentsDone = false
+local function FillComments()
+	if commentsDone then return end
+	local box = self:FindInput("Comments")
+	if not box then return end
+	commentsDone = true
+	local now = box:GetSource(0)
+	if now == nil or now.Value == nil or now.Value == "" then
+		box:SetSource(Text("Created by John Watson - RTS Watson\nhttps://www.youtube.com/@RTSWatson\nFree to use, also in paid work. Not to be sold."), 0)
+	end
+end
+
 function NotifyChanged(inp, param, time)
+	FillComments()
 	if param == nil then return end
 	if inp == InFont then
 		if param.Value == nil or string.len(param.Value) == 0 then
@@ -762,7 +786,7 @@ end
 -- Process
 -- ---------------------------------------------------------------------------
 
-local function Blank(attrs)
+local function Blank(attrs) -- John Watson, RTS Watson
 	local img = Image(attrs)
 	img:Fill(Pixel({ R = 0, G = 0, B = 0, A = 0 }))
 	return img
@@ -1005,7 +1029,7 @@ function Process(req)
 	inputs.glowA = gA
 	inputs.glowB = gB
 	inputs.smoke = smokeSrc
-	inputs.smokeLay = smokeLay
+	inputs.smokeLay = smokeLay -- John Watson
 	local out = Image(imgattrs)
 	if not RunKernel(req, params, 2, inputs, out) then OutImage:Set(req, nil) return end
 
