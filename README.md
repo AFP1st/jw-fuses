@@ -1,6 +1,6 @@
 # JW Fuses
 
-Five free Fusion fuses for DaVinci Resolve, built by John W. with help from Claude AI, for the [Duofun](https://www.youtube.com/@Duofun-x7q) YouTube channel.
+Five free Fusion fuses for DaVinci Resolve, built by John W. with help from Claude AI, for the [RTS Watson](https://www.youtube.com/@RTSWatson) YouTube channel.
 
 Each fuse is a single `.fuse` file. No installers, no account, no watermarks.
 
@@ -30,11 +30,11 @@ Keep only one copy of each fuse in that folder. Two copies clash.
 
 ## Not sure about it? Check it first
 
-Give the `.fuse` file and its manual to Claude and ask whether anything in it is harmful, and whether it will work on your computer. The playlist below has a short video showing how. It is a helpful guide, not a guarantee.
+Give the `.fuse` file and its manual to Claude and ask whether anything in it is harmful, and whether it will work on your computer. Each RTS Watson fuse video shows how at the end. It is a helpful guide, not a guarantee.
 
 ## Video walkthroughs
 
-Demonstration videos are in the [DaVinci Resolve playlist](https://www.youtube.com/playlist?list=PLAfuAsHObDuQ) on the Duofun channel.
+Demonstration videos are coming on the [RTS Watson channel](https://www.youtube.com/@RTSWatson), one for each fuse.
 
 ## Compatibility & testing
 
@@ -44,7 +44,7 @@ Demonstration videos are in the [DaVinci Resolve playlist](https://www.youtube.c
 
 ## Feedback
 
-Got it running on a Mac, or made something with it? Leave a comment on the [Duofun YouTube channel](https://www.youtube.com/@Duofun-x7q).
+Got it running on a Mac, or made something with it? Leave a comment on the [RTS Watson YouTube channel](https://www.youtube.com/@RTSWatson).
 
 The fuses are shared as they are, with no support or updates. You are welcome to change them yourself. We recommend Claude Code: give it the `.fuse` file and describe what you want.
 
